@@ -1,0 +1,9 @@
+pr: 24122
+entries:
+  - category: feature
+    text: >-
+      Added opt-in expert pooling for resident DeepSeek-V4.1 TP8/EP
+      DSpark verification with dispatch-FFN-combine and GLM sigmoid routing
+      with resident CANN MegaMoE. Enable it with
+      expert_pool_config.enabled. The default P1E1 settings can change
+      generated outputs and accuracy. The feature is disabled by default.
