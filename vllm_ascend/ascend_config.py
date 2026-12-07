@@ -33,7 +33,12 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    DeviceAdaptorFamily,
+    HardwareCapability,
+    MoECommPolicy,
+    get_current_hardware_profile,
+)
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
 
@@ -570,14 +575,20 @@ class ExpertPoolConfig:
             raise ValueError("expert_pool_config requires resident EP with PP, PCP and DCP set to 1 and no remapping")
         if is_glm:
             ep_world_size = parallel.world_size_across_dp // parallel.pipeline_parallel_size
-            if (
-                ascend_config.enable_fused_mc2 != 1
-                or not ascend_config._megamoe_supported
-                or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE)
-                # Keep the native MegaMoE range used by use_cann_megamoe.
-                or not 1 < ep_world_size <= 64
-            ):
-                raise ValueError("expert_pool_config for GLM requires resident CANN MegaMoE with EP size in [2, 64]")
+            hardware_profile = get_current_hardware_profile()
+            staged_mc2 = (
+                ascend_config.enable_fused_mc2 == 0
+                and hardware_profile.moe_comm_policy is MoECommPolicy.FUSED_OR_CAPACITY
+            )
+            mega_moe = (
+                ascend_config.enable_fused_mc2 == 1
+                and ascend_config._megamoe_supported
+                and hardware_profile.supports(HardwareCapability.CANN_MEGAMOE)
+            )
+            if not 1 < ep_world_size <= 64 or not (staged_mc2 or mega_moe):
+                raise ValueError(
+                    "expert_pool_config for GLM requires resident A3 MC2 or CANN MegaMoE with EP size in [2, 64]"
+                )
             return
 
         if (

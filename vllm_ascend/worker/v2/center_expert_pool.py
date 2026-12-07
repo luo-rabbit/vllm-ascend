@@ -177,17 +177,15 @@ class CenterExpertPool:
     def select(self, router, hidden_states, logits, input_ids):
         from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 
-        if (
-            _EXTRA_CTX.is_draft_model
-            or _EXTRA_CTX.in_profile_run
-            or _EXTRA_CTX.moe_comm_type is not MoECommType.FUSED_MC2
-        ):
+        if _EXTRA_CTX.is_draft_model or _EXTRA_CTX.in_profile_run:
             return None
+        comm_type = _EXTRA_CTX.moe_comm_type
         if self.glm:
-            if _EXTRA_CTX.use_mega_moe:
+            # Staged and fused MC2 share the TP row and padding layout.
+            if comm_type is MoECommType.MC2 or (comm_type is MoECommType.FUSED_MC2 and _EXTRA_CTX.use_mega_moe):
                 return self._select_glm(router, hidden_states, logits, input_ids)
             return None
-        if not self.active or _EXTRA_CTX.use_mega_moe:
+        if comm_type is not MoECommType.FUSED_MC2 or not self.active or _EXTRA_CTX.use_mega_moe:
             return None
         return self._select_deepseek(router, hidden_states, logits, input_ids)
 

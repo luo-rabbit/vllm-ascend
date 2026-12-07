@@ -479,6 +479,9 @@ For shared-expert fusion use mode `3`:
 --additional-config '{"enable_fused_mc2":3,"expert_pool_config":{"enabled":true,"protected_positions":1,"suffix_experts":1}}'
 ```
 
+On A3, GLM also supports mode `0` for target batches that use staged MC2.
+Batches above the MC2 capacity use native routing through AllToAll.
+
 `enabled` defaults to `false`. `protected_positions` (P, default 1) includes the
 anchor and must not exceed `num_speculative_tokens + 1`. `suffix_experts` (E,
 default 1) is in `[0, Top-K]` and applies uniformly to all compatible target
