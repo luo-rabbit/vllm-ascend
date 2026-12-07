@@ -229,7 +229,16 @@ def test_glm_pool_wrapper_rejects_an_incomplete_native_route(operator_module):
 
 
 @pytest.fixture
-def pool_config_class():
+def pool_hardware():
+    policies = SimpleNamespace(FUSED_OR_CAPACITY=object(), CAPACITY_AND_EXPERT_DENSITY=object())
+    capability = SimpleNamespace(CANN_MEGAMOE=object())
+    profile = SimpleNamespace(moe_comm_policy=policies.FUSED_OR_CAPACITY, cann_megamoe=True)
+    profile.supports = lambda item: item is capability.CANN_MEGAMOE and profile.cann_megamoe
+    return SimpleNamespace(profile=profile, policies=policies, capability=capability)
+
+
+@pytest.fixture
+def pool_config_class(pool_hardware):
     import ast
 
     from pydantic import ConfigDict, Field
@@ -246,16 +255,14 @@ def pool_config_class():
     # AscendConfig services. Full factory coverage remains with normal CPU CI.
     module = ast.parse("from __future__ import annotations\n")
     module.body.append(cls)
-    capability = SimpleNamespace(CANN_MEGAMOE=object())
     namespace = {
         "__name__": __name__,
         "config": helpers.config,
         "ConfigDict": ConfigDict,
         "Field": Field,
-        "HardwareCapability": capability,
-        "get_current_hardware_profile": lambda: SimpleNamespace(
-            supports=lambda item: item is capability.CANN_MEGAMOE
-        ),
+        "HardwareCapability": pool_hardware.capability,
+        "MoECommPolicy": pool_hardware.policies,
+        "get_current_hardware_profile": lambda: pool_hardware.profile,
     }
     exec(compile(ast.fix_missing_locations(module), str(config_path), "exec"), namespace)
     return namespace["ExpertPoolConfig"]
@@ -408,12 +415,54 @@ def test_glm_megamoe_rejects_unsupported_ep_size(pool_config_class, glm_runtime_
         pool_config_class(enabled=True).validate_runtime(vc, ac)
 
 
+@pytest.mark.parametrize("tp,dp", [(1, 16), (16, 1), (16, 4)])
+def test_glm_staged_mc2_does_not_require_megamoe(pool_config_class, glm_runtime_config, pool_hardware, tp, dp):
+    vc, ac = glm_runtime_config
+    vc.parallel_config.tensor_parallel_size = tp
+    vc.parallel_config.data_parallel_size = dp
+    vc.parallel_config.world_size_across_dp = tp * dp
+    ac.enable_fused_mc2 = 0
+    ac._megamoe_supported = False
+    pool_hardware.profile.cann_megamoe = False
+    pool_config_class(enabled=True).validate_runtime(vc, ac)
+
+
+@pytest.mark.parametrize("ep_size,has_mc2_policy", [(1, True), (128, True), (16, False)])
+def test_glm_staged_mc2_requires_supported_policy_and_ep_size(
+    pool_config_class, glm_runtime_config, pool_hardware, ep_size, has_mc2_policy
+):
+    vc, ac = glm_runtime_config
+    vc.parallel_config.tensor_parallel_size = 1
+    vc.parallel_config.data_parallel_size = ep_size
+    vc.parallel_config.world_size_across_dp = ep_size
+    ac.enable_fused_mc2 = 0
+    ac._megamoe_supported = False
+    if not has_mc2_policy:
+        pool_hardware.profile.moe_comm_policy = pool_hardware.policies.CAPACITY_AND_EXPERT_DENSITY
+    with pytest.raises(ValueError):
+        pool_config_class(enabled=True).validate_runtime(vc, ac)
+
+
+def test_glm_staged_mc2_does_not_admit_fused_dispatch_without_megamoe(pool_config_class, glm_runtime_config):
+    vc, ac = glm_runtime_config
+    vc.parallel_config.world_size_across_dp = vc.parallel_config.tensor_parallel_size
+    ac._megamoe_supported = False
+    with pytest.raises(ValueError):
+        pool_config_class(enabled=True).validate_runtime(vc, ac)
+
+
 @pytest.fixture
-def routing_runtime(monkeypatch):
+def moe_comm_types():
+    return SimpleNamespace(FUSED_MC2=object(), MC2=object(), ALLTOALL=object())
+
+
+@pytest.fixture
+def routing_runtime(monkeypatch, moe_comm_types):
     import sys
 
-    comm = object()
-    context = SimpleNamespace(is_draft_model=False, in_profile_run=False, moe_comm_type=comm, use_mega_moe=False)
+    context = SimpleNamespace(
+        is_draft_model=False, in_profile_run=False, moe_comm_type=moe_comm_types.FUSED_MC2, use_mega_moe=False
+    )
 
     class Router:
         tid2eid = bias_vl = custom_routing_function = e_score_correction_bias = None
@@ -442,7 +491,7 @@ def routing_runtime(monkeypatch):
             get_tensor_model_parallel_rank=lambda: 3, tensor_model_parallel_all_reduce=lambda votes: votes
         ),
         "vllm_ascend.ascend_forward_context": SimpleNamespace(
-            _EXTRA_CTX=context, MoECommType=SimpleNamespace(FUSED_MC2=comm)
+            _EXTRA_CTX=context, MoECommType=moe_comm_types
         ),
         "vllm_ascend.ops.fused_moe.router.fused_topk_router": SimpleNamespace(AscendFusedTopKRouter=Router),
         "vllm_ascend.ops.triton.deepseek_expert_pool": SimpleNamespace(route_experts=pooled),
@@ -505,7 +554,38 @@ def test_deepseek_does_not_use_another_routers_scratch(pool_module, routing_runt
     assert pool.select(router, logits, logits, None) is None
 
 
+@pytest.mark.parametrize(
+    "glm,backend,inactive_flag",
+    [
+        (False, "MC2", None),
+        (True, "ALLTOALL", None),
+        (True, "FUSED_MC2", None),
+        (True, "MC2", "is_draft_model"),
+        (True, "MC2", "in_profile_run"),
+    ],
+)
+def test_staged_mc2_pool_leaves_unsupported_forwards_native(
+    monkeypatch, pool_module, routing_runtime, moe_comm_types, glm, backend, inactive_flag
+):
+    router, context = routing_runtime
+    context.moe_comm_type = getattr(moe_comm_types, backend)
+    if inactive_flag is not None:
+        setattr(context, inactive_flag, True)
+    config = SimpleNamespace(protected_positions=1, suffix_experts=1)
+    pool = pool_module.CenterExpertPool(config, "cpu", 16, 4, 1, glm=glm)
+    pool.active = True
+
+    def unexpected_pool(*args):
+        pytest.fail("Unsupported forward must use the router's native path")
+
+    monkeypatch.setattr(pool, "_select_deepseek", unexpected_pool)
+    monkeypatch.setattr(pool, "_select_glm", unexpected_pool)
+    logits = torch.zeros((4, 16))
+    assert pool.select(router, logits, logits, None) is None
+
+
 @pytest.mark.parametrize("use_triton", [False, True])
+@pytest.mark.parametrize("backend", ["FUSED_MC2", "MC2"])
 @pytest.mark.parametrize(
     "rank,bounds,contributors,restricted",
     [
@@ -514,14 +594,24 @@ def test_deepseek_does_not_use_another_routers_scratch(pool_module, routing_runt
     ],
 )
 def test_glm_sp_shards_mask_local_padding_and_join_vote_reduce(
-    monkeypatch, pool_module, routing_runtime, rank, bounds, contributors, restricted, use_triton
+    monkeypatch,
+    pool_module,
+    routing_runtime,
+    moe_comm_types,
+    rank,
+    bounds,
+    contributors,
+    restricted,
+    use_triton,
+    backend,
 ):
     import sys
 
     router, context = routing_runtime
     router.num_logical_experts = 16
     router.scoring_func = "sigmoid"
-    context.use_mega_moe = True
+    context.moe_comm_type = getattr(moe_comm_types, backend)
+    context.use_mega_moe = backend == "FUSED_MC2"
     context.moe_comm_method = SimpleNamespace(prepare_finalize=SimpleNamespace(replace_allreduce=True, num_tokens=4))
     ballots = []
 
