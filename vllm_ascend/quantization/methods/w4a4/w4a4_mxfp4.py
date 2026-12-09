@@ -329,6 +329,14 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         _rename_packed_weight_parameter(layer, "w13_weight")
         _rename_packed_weight_parameter(layer, "w2_weight")
 
+        moe_config = getattr(layer, "moe_config", None)
+        if getattr(moe_config, "deepgemm_mega_moe", False) is True:
+            from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
+
+            # The native packer consumes the original checkpoint weights and scales.
+            layer._deepgemm_mega_moe = DeepGemmExperts(layer)
+            return
+
         g_num, n_size, k_size = layer.w13_weight_scale.shape
         # The NPU scale layout packs two adjacent MX scales together. Append
         # one neutral entry when a valid local shard contains an odd count.

@@ -9,7 +9,14 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
-from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    CompilationConfig,
+    KernelConfig,
+    KVTransferConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms import PlatformEnum
@@ -30,6 +37,7 @@ from vllm_ascend.platform import (
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
     _setup_compile_backend,
+    _validate_deepgemm_mega_moe,
     _validate_deepseek_v4_tp_config,
     _validate_deepseek_v41_adaptive_config,
     _validate_draft_decode_context_parallel_config,
@@ -162,6 +170,47 @@ def test_dcp_kv_transfer_validates_explicit_and_legacy_interleave(
     else:
         _validate_initial_dcp_kv_interleave(config)
     assert config.parallel_config.cp_kv_cache_interleave_size == expected_interleave
+
+
+@pytest.mark.parametrize("device", [AscendDeviceType.A3, AscendDeviceType.A5])
+@pytest.mark.parametrize(
+    ("model_type", "text_model_type", "accepted"),
+    [
+        ("deepseek_v4", None, True),
+        ("glm5_next", "glm5_next_text", True),
+        ("glm5_next", None, False),
+        ("other", None, False),
+    ],
+)
+def test_deepgemm_backend_hardware_guard(device, model_type, text_model_type, accepted):
+    config = SimpleNamespace(
+        kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type=model_type, n_routed_experts=256),
+            hf_text_config=None if text_model_type is None else SimpleNamespace(model_type=text_model_type),
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            enable_expert_parallel=True,
+            world_size_across_dp=4,
+            pipeline_parallel_size=1,
+        ),
+    )
+    with patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device)):
+        if device == AscendDeviceType.A3:
+            with pytest.raises(ValueError, match="Ascend 950"):
+                _validate_deepgemm_mega_moe(config)
+        elif not accepted:
+            with pytest.raises(ValueError, match="requires a DeepSeek V4 family or GLM-5.3 model"):
+                _validate_deepgemm_mega_moe(config)
+        else:
+            _validate_deepgemm_mega_moe(config)
+            config.parallel_config.world_size_across_dp = 1
+            with pytest.raises(ValueError, match="at least two expert-parallel ranks"):
+                _validate_deepgemm_mega_moe(config)
+
+        config.kernel_config = KernelConfig()
+        _validate_deepgemm_mega_moe(config)
 
 
 @pytest.mark.parametrize("block_size,interleave", [(768, 128), (768, 384), (768, 768), (1536, 768), (1536, 1536)])

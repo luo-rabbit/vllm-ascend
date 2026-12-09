@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
@@ -138,6 +139,36 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         mx_profile.start().return_value.supports_weight_format.return_value = True
         self.addCleanup(mx_profile.stop)
         self.scheme = AscendW4A4MXFP4DynamicFusedMoEMethod()
+
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
+    def test_process_weights_hands_the_checkpoint_layout_to_deepgemm(self, mock_vllm):
+        mock_vllm.return_value = create_mock_vllm_config()
+        layer = nn.Module()
+        layer.moe_config = SimpleNamespace(deepgemm_mega_moe=True)
+        shapes = {
+            "w13_weight": (self.num_experts, 2 * self.intermediate_size, self.hidden_size // 2),
+            "w2_weight": (self.num_experts, self.hidden_size, self.intermediate_size // 2),
+            "w13_weight_scale": (self.num_experts, 2 * self.intermediate_size, self.hidden_size // 32),
+            "w2_weight_scale": (self.num_experts, self.hidden_size, self.intermediate_size // 32),
+        }
+        for name, shape in shapes.items():
+            layer.register_parameter(
+                name, nn.Parameter(torch.randint(0, 255, shape, dtype=torch.uint8), requires_grad=False)
+            )
+        originals = {name: getattr(layer, name).detach().clone() for name in shapes}
+        backend = SimpleNamespace()
+
+        with patch("vllm_ascend.ops.fused_moe.deepgemm_mega_moe.DeepGemmExperts", return_value=backend) as pack:
+            self.scheme.process_weights_after_loading(layer)
+
+        pack.assert_called_once_with(layer)
+        self.assertIs(layer._deepgemm_mega_moe, backend)
+        # The native packer consumes the checkpoint tensors: no transpose, reshape or NZ cast here.
+        for name, original in originals.items():
+            packed = getattr(layer, name).detach()
+            self.assertEqual(tuple(packed.shape), tuple(original.shape))
+            torch.testing.assert_close(packed, original, rtol=0, atol=0)
+        self.assertFalse(hasattr(layer, "cann_mega_moe_w13_weight_list"))
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
     def test_get_weight_static_method(self, mock_vllm):

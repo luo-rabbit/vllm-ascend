@@ -46,3 +46,10 @@ A5_SUPPORT_MEGA_MOE_QUANT_TYPES = frozenset(
         QuantType.W8A8MXFP,
     }
 )
+
+# Routed-expert quant types the DeepGEMM MegaMoE backend accepts, mapped to the kernel MMA
+# type each one selects: W4A8 dispatches MXFP8 activations, W4A4 dispatches MXFP4 activations.
+DEEPGEMM_MEGA_MOE_MMA_TYPES = {
+    QuantType.W4A8MXFP: "fp8xfp4",
+    QuantType.W4A4MXFP: "fp4xfp4",
+}

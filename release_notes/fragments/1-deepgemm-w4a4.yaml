@@ -1,0 +1,11 @@
+pr: 1
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950, the DeepGEMM MegaMoE backend also accepts models whose
+      routed experts are quantized W4A4_MXFP, such as GLM-5.3: dispatch
+      activations are quantized to MXFP4 and the first grouped matmul runs
+      FP4 x FP4. Select it with
+      `--kernel-config '{"moe_backend":"deep_gemm_mega_moe"}'` and expert
+      parallelism. The W4A4 path has been validated on Ascend 950 at EP8 with
+      a dummy checkpoint; accuracy and performance are not yet validated.
